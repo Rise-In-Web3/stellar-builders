@@ -1,0 +1,72 @@
+# Builds and tests the learner's check-in folder on every pull request.
+#
+# Runs on `pull_request` (never `pull_request_target`) with a read-only token
+# and no secrets: a pull request's code can't reach anything worth stealing.
+# The Rise In check-in bot reads this job's result ("checkin") before merging.
+name: checkin
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checkin-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the check-in folder
+        id: folder
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only "$BASE"...HEAD)"
+          echo "Changed files:"; echo "$changed"
+          folders="$(echo "$changed" | awk -F/ '$1=="periods" && NF>=4 {print $1"/"$2"/"$3}' | sort -u)"
+          outside="$(echo "$changed" | awk -F/ '!($1=="periods" && NF>=4)')"
+          if [[ -n "$outside" ]]; then
+            echo "::error::Only change files inside periods/<period>/<your-username>/. Outside: $outside"
+            exit 1
+          fi
+          if [[ "$(echo "$folders" | grep -c .)" != "1" ]]; then
+            echo "::error::Change exactly one check-in folder. Found: $folders"
+            exit 1
+          fi
+          owner="$(echo "$folders" | cut -d/ -f3)"
+          lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
+          if [[ "$(lower "$owner")" != "$(lower "$AUTHOR")" ]]; then
+            echo "::error::The folder must be named after your GitHub username ($AUTHOR), not $owner."
+            exit 1
+          fi
+          echo "dir=$folders" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ steps.folder.outputs.dir }}
+
+      - name: Test
+        working-directory: ${{ steps.folder.outputs.dir }}
+        run: cargo test
+
+      # soroban-sdk 29+ only builds contracts through the Stellar CLI.
+      - uses: stellar/stellar-cli@v30.0.1
+
+      - name: Build the contract
+        working-directory: ${{ steps.folder.outputs.dir }}
+        run: stellar contract build
